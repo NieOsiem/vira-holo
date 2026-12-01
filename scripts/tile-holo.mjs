@@ -168,4 +168,5 @@ function renderHolograms() {
     holo.update(ticker.deltaMS);
     holo.render(renderer);
   }
+  HoloRenderer.redrawDueText();
 }

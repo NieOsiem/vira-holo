@@ -238,6 +238,8 @@ export default class TextPanel {
   pages = [];
   /** Whether the content shows the in-game date or time (re-render when it changes). */
   usesTime = false;
+  /** The pages last read from the sign's text or journal, reused while only the resolution changes. */
+  #source = null;
   #key = "";
   /**
    * Pages laid out at LAYOUT_SCALE, kept while content, font and panel size stay the same: a new resolution (zoom)
@@ -255,13 +257,21 @@ export default class TextPanel {
    * @param {number} [devicePixels=1]   Device pixels per scene pixel on screen, so zoomed-in text stays sharp
    * @param {number} [squash=1]   How much the panel's height is foreshortened on screen: textures are that much
    *                              shorter (pages are laid out at full height and squashed into them)
+   * @param {object} [options]
+   * @param {boolean} [options.reload=true]   Read the content again (false: only the resolution changed)
    */
-  async update(text, width, height, devicePixels=1, squash=1) {
+  async update(text, width, height, devicePixels=1, squash=1, {reload=true}={}) {
     const font = text.font || CONFIG.defaultFontFamily || "Signika";
     const density = Math.round(Math.max(OVERSAMPLE, devicePixels) * 1000) / 1000;
     const request = ++this.#request;
-    const {pages, usesTime} = await sourcePages(text);
-    if ( (request !== this.#request) || this.#destroyed ) return; // Superseded or destroyed meanwhile
+    // Cleared at once, so a redraw that supersedes this read reads the content again rather than reuse the old.
+    if ( reload ) this.#source = null;
+    if ( !this.#source ) {
+      const source = await sourcePages(text);
+      if ( (request !== this.#request) || this.#destroyed ) return; // Superseded or destroyed meanwhile
+      this.#source = source;
+    }
+    const {pages, usesTime} = this.#source;
     this.usesTime = usesTime;
     const layoutKey = JSON.stringify([pages, font, text.size, text.align, text.scroll, Math.round(width),
       Math.round(height)]);
@@ -281,17 +291,18 @@ export default class TextPanel {
       const images = new Map(await Promise.all(sources.map(async src => [src, await loadImage(src)])));
       if ( (key !== this.#key) || this.#destroyed ) return;
       const options = {font, size: text.size, align: text.align, scroll: text.scroll, width, height, html};
-      this.#layouts = pages.map(blocks => layoutPage(blocks, images, options));
+      const layouts = pages.map(blocks => layoutPage(blocks, images, options));
+      await Promise.all(layouts.flatMap(layout => layout.items.filter(item => item.image).map(item => {
+        return item.image.decode().catch(err => {
+          console.warn("Vira Holo | Could not draw a block of sign text", err);
+          item.image = null;
+        });
+      })));
+      if ( (key !== this.#key) || this.#destroyed ) return;
+      this.#layouts = layouts;
       this.#layoutKey = layoutKey;
     }
-    // One page at a time: pages share the font family's HTML style, which each draws with its own sizes.
-    const layouts = this.#layouts;
-    const rendered = [];
-    for ( const layout of layouts ) rendered.push(await renderPage(layout, {density, squash, speed: text.speed}));
-    if ( (key !== this.#key) || this.#destroyed ) {
-      for ( const page of rendered ) page.texture.destroy(true);
-      return;
-    }
+    const rendered = this.#layouts.map(layout => renderPage(layout, {density, squash, speed: text.speed}));
     const old = this.pages;
     this.pages = rendered;
     for ( const page of old ) page.texture.destroy(true);
@@ -319,6 +330,12 @@ function layoutPage(blocks, images, {font, size, align, scroll, width, height, h
   const measurer = html ? new PIXI.HTMLText("", html) : null;
   if ( measurer ) measurer.maxWidth = measurer.maxHeight = MAX_SIZE;
   const layout = lay(items, {font, size, align, scroll, width, height, html, measurer, scale});
+  // The shared HTML style still has this page's sizes: nothing awaited since it was laid out.
+  for ( const item of layout.items ) {
+    if ( !item.html ) continue;
+    item.padding = html.padding;
+    item.image = htmlImage(measurer.sanitiseText(item.html), html, item.w, item.h);
+  }
   measurer?.destroy();
   // Targets on the panel (its window onto the texture). Scrolling content passes through the whole window.
   const panelW = width * scale;
@@ -330,7 +347,7 @@ function layoutPage(blocks, images, {font, size, align, scroll, width, height, h
     targets = [[0.06, Math.min(...targets.map(t => t[1])), 0.94, Math.max(...targets.map(t => t[3]))]];
   }
   return {
-    ...layout, targets, scale, html, align, scroll,
+    ...layout, targets, scale, scroll,
     window: [Math.min(1, panelW / layout.width), Math.min(1, panelH / layout.height)]
   };
 }
@@ -339,12 +356,11 @@ function layoutPage(blocks, images, {font, size, align, scroll, width, height, h
  * Draw a laid-out page into a texture at `density` texture pixels per scene pixel (texts are drawn at that
  * resolution rather than laid out again), its height squashed by `squash`.
  */
-async function renderPage(layout, {density, squash, speed}) {
-  const {html, scroll} = layout;
+function renderPage(layout, {density, squash, speed}) {
+  const {scroll} = layout;
   const zoom = Math.min(density / layout.scale, MAX_SIZE / Math.max(layout.width, layout.height, 1));
-  if ( layout.items.some(item => item.html) ) setHtmlSize(html, layout.align, layout.fontSize, layout.wrapWidth);
   const container = new PIXI.Container();
-  const rendering = [];
+  const drawn = [];
   for ( const item of layout.items ) {
     let object;
     if ( item.texture ) {
@@ -352,32 +368,86 @@ async function renderPage(layout, {density, squash, speed}) {
       object.width = item.w;
       object.height = item.h;
       object.position.set(item.x, item.y);
+    } else if ( item.html ) {
+      if ( !item.image ) continue;
+      object = htmlSprite(item, zoom);
+      drawn.push(object.texture);
     } else {
-      if ( item.html ) {
-        object = new PIXI.HTMLText(item.html, html);
-        object.maxWidth = object.maxHeight = MAX_SIZE;
-      }
-      else object = new PIXI.Text(item.text, item.style);
+      object = new PIXI.Text(item.text, item.style);
       object.resolution = zoom;
-      if ( item.html ) rendering.push(object.updateText(false));
       object.anchor.set(item.anchor, 0);
       object.position.set(item.x, item.y);
     }
     container.addChild(object);
   }
-  await Promise.all(rendering); // HTML blocks are drawn as images, which load asynchronously
   container.scale.set(zoom, zoom * squash);
   const w = Math.max(2, Math.ceil(layout.width * zoom));
   const h = Math.max(2, Math.ceil(layout.height * zoom * squash));
   const texture = PIXI.RenderTexture.create({width: w, height: h});
   canvas.app.renderer.render(container, {renderTexture: texture, clear: true});
-  // Text textures go with it; image textures belong to Foundry's cache, and the HTML style is kept for reuse.
+  // Text textures go with it; image textures belong to Foundry's cache.
   container.destroy({children: true});
+  // HTML blocks' canvases can be large: free them now rather than whenever they are garbage collected.
+  for ( const block of drawn ) {
+    const surface = block.baseTexture.resource.source;
+    block.destroy(true);
+    surface.width = surface.height = 0;
+  }
   const pace = layout.pace * speed;
   return {
     texture, targets: layout.targets, window: layout.window,
     rate: scroll === "left" ? [pace / layout.width, 0] : (scroll === "up" ? [0, pace / layout.height] : [0, 0])
   };
+}
+
+/**
+ * A block of HTML as an SVG image, built as PIXI.HTMLText builds it at resolution 1 (load it with `decode()`).
+ * HTMLText re-measures on every draw, which costs a whole-document style and layout pass (100+ ms in a busy world),
+ * so zooming only draws this image at another size (see htmlSprite).
+ * @param {string} html     Sanitised as HTMLText does
+ * @param {PIXI.HTMLTextStyle} style   With the sizes the block was measured at
+ * @param {number} width    Measured size, padding included
+ * @param {number} height
+ */
+function htmlImage(html, style, width, height) {
+  const svgNS = "http://www.w3.org/2000/svg";
+  const htmlNS = "http://www.w3.org/1999/xhtml";
+  const svg = document.createElementNS(svgNS, "svg");
+  const object = document.createElementNS(svgNS, "foreignObject");
+  const css = document.createElementNS(htmlNS, "style");
+  const div = document.createElementNS(htmlNS, "div");
+  svg.setAttribute("width", String(width));
+  svg.setAttribute("height", String(height));
+  // Room to lay out in, as HTMLText gives it: a narrower one could wrap the text differently from how it measured.
+  object.setAttribute("width", "10000");
+  object.setAttribute("height", "10000");
+  object.style.overflow = "hidden";
+  css.textContent = style.toGlobalCSS();
+  div.setAttribute("style", style.toCSS(1));
+  div.innerHTML = html;
+  object.append(css, div);
+  svg.append(object);
+  const image = new Image(width, height);
+  image.src = `data:image/svg+xml;charset=utf8,${encodeURIComponent(new XMLSerializer().serializeToString(svg))}`;
+  return image;
+}
+
+/**
+ * A block of HTML drawn from its SVG image at `zoom` texture pixels per layout pixel. Drawn at a size, an SVG is
+ * rasterised afresh at that size: pixel for pixel what HTMLText rasterises at that resolution. Shown at the size it
+ * was measured at, text at item.y (its padding above) and aligned at item.x by the anchor. (HTMLText declares its
+ * texture 2 × padding larger than the image it uploads, which stretched sign text, the more the lower the resolution.)
+ */
+function htmlSprite(item, zoom) {
+  const surface = document.createElement("canvas");
+  surface.width = Math.max(1, Math.ceil(item.w * zoom));
+  surface.height = Math.max(1, Math.ceil(item.h * zoom));
+  surface.getContext("2d").drawImage(item.image, 0, 0, item.w * zoom, item.h * zoom);
+  const sprite = new PIXI.Sprite(new PIXI.Texture(new PIXI.BaseTexture(surface)));
+  sprite.scale.set(1 / zoom);
+  const {padding} = item;
+  sprite.position.set(item.x - (item.anchor * (item.w - (2 * padding))) - padding, item.y - padding);
+  return sprite;
 }
 
 function setHtmlSize(style, align, size, wrapWidth) {
@@ -465,7 +535,7 @@ function layoutColumn(items, {font, size, align, scroll, width, height, scale, h
     y += item.h + gap;
   }
   return {
-    items: placed, width: W, targets, fontSize, wrapWidth: innerW,
+    items: placed, width: W, targets,
     height: scrolling ? contentHeight + (2 * pad) + H : H,
     pace: fontSize * LINE_HEIGHT * SCROLL_UP
   };
